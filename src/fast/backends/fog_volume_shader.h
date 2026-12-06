@@ -195,7 +195,8 @@ float CliffSplitGate(float4 weights, float4 densities, float4 floors, float floo
     float4 slope = (floors - floorY) / max(min(spacing.x, spacing.y), 1.0);
     float slopeVariance = dot(weights * densities, slope * slope) / max(density, 0.0001);
     return smoothstep(0.03, 0.09, slopeVariance);
-}
+})hlsl"
+R"hlsl(
 
 // Floor of each corner's layer once the cell splits. A cell against a wall splits because of the corner on top of
 // it, and the corners down on the ramp beside it used to keep one flat sheet each: a saw of teeth along the foot of
