@@ -35,7 +35,7 @@
 #include "fast/interpreter.h"
 #include "fast/fog_volume.h"
 #include "fast/fog_detail.h"
-#include "fast/labpbr_kokiri.h"
+#include "fast/surface_materials.h"
 #include "fast/screen_projection.h"
 #include "fast/world_postprocess.h"
 #include <atomic>
@@ -154,6 +154,9 @@ extern "C" uint32_t FastQueueFogVolume(const FastFogVolume* volume, const FastFo
 }
 
 namespace Fast {
+#if defined(_WIN32) && defined(ENABLE_DX11)
+void RefreshSurfaceMaterialMaps(GfxRenderingAPIDX11& renderer, void (*flush)(void*), void* interpreter);
+#endif
 
 static UcodeHandlers ucode_handler_index = ucode_f3dex2;
 
@@ -244,22 +247,23 @@ struct WorldGeometryCapture {
 thread_local WorldGeometryCapture worldGeometry;
 
 #if defined(_WIN32) && defined(ENABLE_DX11)
-struct KokiriLabPbrReplay {
+struct SurfaceMaterialReplay {
     GfxRenderingAPIDX11* renderer = nullptr;
     bool armed = false;
-    KokiriLabPbrMaterial batchMaterial = KokiriLabPbrMaterial::None;
+    SurfaceMaterialId batchMaterial = SurfaceMaterialId{ 0 };
     std::array<bool, MAX_VERTICES> vertices{};
-    KokiriLabPbrLighting lighting{};
+    SurfaceMaterialLighting lighting{};
     std::array<float, 3> sun{};
+    bool clampT = false; // do último material resolvido; vai em lighting.sun[3]
 };
 
-thread_local KokiriLabPbrReplay kokiriLabPbr;
-thread_local std::array<bool, KokiriLabPbrSurfaces.size()> kokiriLabPbrReported{};
+thread_local SurfaceMaterialReplay surfaceMaterials;
+thread_local std::set<SurfaceMaterialId> surfaceMaterialReported;
 // LabPBR variants the backend refused. The backend answers "refused" and "not built yet" with the same nullptr, so
 // without this memo every eligible triangle would Flush() and retry the build. Dropped with the shader cache.
-thread_local std::set<std::pair<uint64_t, uint64_t>> kokiriLabPbrRefused;
+thread_local std::set<std::pair<uint64_t, uint64_t>> surfaceMaterialRefused;
 
-bool ReadKokiriLabPbrLighting(const float (&projection)[4][4], KokiriLabPbrLighting& lighting) {
+bool ReadSurfaceMaterialLighting(const float (&projection)[4][4], SurfaceMaterialLighting& lighting) {
     using Vector = std::array<float, 3>;
     const auto column = [&](unsigned i) -> Vector { return {projection[0][i], projection[1][i], projection[2][i]}; };
     const auto cross = [](const Vector& a, const Vector& b) -> Vector {
@@ -275,7 +279,7 @@ bool ReadKokiriLabPbrLighting(const float (&projection)[4][4], KokiriLabPbrLight
     const float denominator = dot(x, yw);
     if (!std::isfinite(denominator) || std::abs(denominator) < 1e-5f)
         return false;
-    const float sunLength = std::sqrt(dot(kokiriLabPbr.sun, kokiriLabPbr.sun));
+    const float sunLength = std::sqrt(dot(surfaceMaterials.sun, surfaceMaterials.sun));
     if (sunLength <= 0.0f)
         return false;
     for (unsigned i = 0; i < 3; ++i) {
@@ -283,26 +287,50 @@ bool ReadKokiriLabPbrLighting(const float (&projection)[4][4], KokiriLabPbrLight
                             projection[3][3] * xy[i]) / denominator;
         if (!std::isfinite(lighting.eye[i]))
             return false;
-        lighting.sun[i] = kokiriLabPbr.sun[i] / sunLength;
+        lighting.sun[i] = surfaceMaterials.sun[i] / sunLength;
     }
+    lighting.sun[3] = surfaceMaterials.clampT ? 1.0f : 0.0f;
     return true;
 }
 
-KokiriLabPbrMaterial FindKokiriLabPbrSurface(const RawTexMetadata& meta, uint32_t width, uint32_t height,
-                                           uint32_t tileWidth, uint32_t tileHeight, bool clampT, bool textureEdge) {
+constexpr bool ValidSurfaceMaterialSampler(unsigned mode) {
+    return mode == G_TX_WRAP || mode == G_TX_CLAMP;
+}
+
+constexpr uint32_t SurfaceMaterialSamplerFlags(unsigned modeS, unsigned modeT, bool textureEdge) {
+    return (modeS == G_TX_CLAMP ? SurfaceMaterialClampU : 0u) |
+           (modeT == G_TX_CLAMP ? SurfaceMaterialClampV : 0u) | (textureEdge ? SurfaceMaterialCutout : 0u);
+}
+
+static_assert(ValidSurfaceMaterialSampler(G_TX_WRAP) && ValidSurfaceMaterialSampler(G_TX_CLAMP) &&
+              !ValidSurfaceMaterialSampler(G_TX_MIRROR));
+static_assert(SurfaceMaterialSamplerFlags(G_TX_CLAMP, G_TX_WRAP, false) == SurfaceMaterialClampU);
+static_assert(SurfaceMaterialSamplerFlags(G_TX_WRAP, G_TX_CLAMP, true) ==
+              (SurfaceMaterialClampV | SurfaceMaterialCutout));
+
+SurfaceMaterialId FindSurfaceMaterial(const RawTexMetadata& meta, uint32_t width, uint32_t height,
+                                      uint32_t tileWidth, uint32_t tileHeight, uint32_t flags) {
     if (!meta.resource || meta.type != TextureType::RGBA16bpp || meta.h_byte_scale != 1.0f ||
         meta.v_pixel_scale != 1.0f || (meta.resource->Flags & (TEX_FLAG_LOAD_AS_RAW | TEX_FLAG_LOAD_AS_IMG)) ||
         meta.width != width || meta.height != height || width != tileWidth || height != tileHeight)
-        return KokiriLabPbrMaterial::None;
+        return SurfaceMaterialId{ 0 };
 
-    const auto& path = meta.resource->GetInitData()->Path;
-    for (size_t i = 0; i < KokiriLabPbrSurfaces.size(); ++i) {
-        const auto& surface = KokiriLabPbrSurfaces[i];
-        if (surface.width == width && surface.height == height && path == surface.texture &&
-            surface.clampT == clampT && surface.textureEdge == textureEdge)
-            return static_cast<KokiriLabPbrMaterial>(i);
-    }
-    return KokiriLabPbrMaterial::None;
+    // O registro é do host (linkspan.oot.materials): a LUS só pergunta pelo caminho, tamanho e estado do tile.
+    const auto& provider = GetSurfaceMaterialProvider();
+    if (!provider.resolve)
+        return SurfaceMaterialId{ 0 };
+    std::string_view path = meta.resource->GetInitData()->Path;
+    if (path.starts_with("__OTR__"))
+        path.remove_prefix(7);
+    SurfaceMaterialQuery query;
+    query.texture = path;
+    query.width = width;
+    query.height = height;
+    query.flags = flags;
+    const SurfaceMaterialId id = provider.resolve(query);
+    if (id)
+        surfaceMaterials.clampT = (flags & SurfaceMaterialClampV) != 0;
+    return id;
 }
 #endif
 std::atomic<WorldMaterialMatcher> worldMaterialMatcher = nullptr;
@@ -372,8 +400,8 @@ void Interpreter::Flush() {
         // when the bound shader is a toon variant, so it is a no-op for ordinary draws.
         mRapi->SetToonLighting(mRsp->toon_light_dir, mRsp->toon_light_color, mRsp->toon_ambient);
 #if defined(_WIN32) && defined(ENABLE_DX11)
-        if (kokiriLabPbr.batchMaterial != KokiriLabPbrMaterial::None)
-            SetKokiriLabPbrDraw(kokiriLabPbr.batchMaterial, kokiriLabPbr.lighting);
+        if (surfaceMaterials.batchMaterial != SurfaceMaterialId{ 0 })
+            SetSurfaceMaterialDraw(surfaceMaterials.batchMaterial, surfaceMaterials.lighting);
 #endif
         mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
 #if defined(_WIN32) && defined(ENABLE_DX11)
@@ -735,7 +763,7 @@ void Interpreter::TextureCacheClear() {
 
 void Interpreter::ShaderCacheClear() {
 #if defined(_WIN32) && defined(ENABLE_DX11)
-    kokiriLabPbrRefused.clear();
+    surfaceMaterialRefused.clear();
 #endif
     mRapi->ClearShaderCache();
 }
@@ -1976,9 +2004,9 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         bool labPbrVertex = false;
 #if defined(_WIN32) && defined(ENABLE_DX11)
         // Disarmed: no write. vertices[] is only read while armed (triangle path) and is cleared on every arm
-        // (FAST_WORLD_KOKIRI_LABPBR_BEGIN), so a stale entry left from an earlier armed span is never observed.
-        if (kokiriLabPbr.armed && dest_index < MAX_VERTICES)
-            labPbrVertex = kokiriLabPbr.vertices[dest_index] = true;
+        // (FAST_WORLD_SURFACE_MATERIALS_BEGIN), so a stale entry left from an earlier armed span is never observed.
+        if (surfaceMaterials.armed && dest_index < MAX_VERTICES)
+            labPbrVertex = surfaceMaterials.vertices[dest_index] = true;
 #endif
         if (waterArmed || worldGeometry.armed || worldGeometry.transmissionArmed || labPbrVertex ||
             ((mRsp->geometry_mode & G_LIGHTING) && (mRdp->toon || mRdp->toon_shadow))) {
@@ -2632,43 +2660,47 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     const uint64_t shaderOptions = comb->shader_id1 | tm * SHADER_OPT(TEXEL0_CLAMP_S);
     struct ShaderProgram* prg = nullptr;
 #if defined(_WIN32) && defined(ENABLE_DX11)
-    KokiriLabPbrLighting labPbrLighting{};
-    auto labPbrMaterial = KokiriLabPbrMaterial::None;
+    SurfaceMaterialLighting labPbrLighting{};
+    auto labPbrMaterial = SurfaceMaterialId{ 0 };
     // A native texture-edge combiner discards holes and sets the alpha of surviving samples to 1.
     // Depth-writing LabPBR draws can preserve that path for a catalogued cutout without adding blended surfaces.
-    if (kokiriLabPbr.armed && depthWritingWorldTriangle && (!use_alpha || texture_edge) && !alpha_threshold &&
+    if (surfaceMaterials.armed && depthWritingWorldTriangle && (!use_alpha || texture_edge) && !alpha_threshold &&
         !use_noise && !invisible &&
         !use_grayscale && !use_toon && mShaderStack.empty() && comb->usedTextures[0] &&
-        kokiriLabPbr.vertices[vtx1_idx] && kokiriLabPbr.vertices[vtx2_idx] && kokiriLabPbr.vertices[vtx3_idx] &&
+        surfaceMaterials.vertices[vtx1_idx] && surfaceMaterials.vertices[vtx2_idx] && surfaceMaterials.vertices[vtx3_idx] &&
         (mRdp->other_mode_l & ZMODE_DEC) == ZMODE_OPA && mRenderingState.mTextures[0] &&
         (cc_options & (SHADER_OPT(TEXEL0_MASK) | SHADER_OPT(TEXEL1_MASK) |
                        SHADER_OPT(TEXEL0_BLEND) | SHADER_OPT(TEXEL1_BLEND))) == 0) {
         const auto& tile = mRdp->texture_tile[effective_tile[0]];
-        if (tile.cms == G_TX_WRAP && (tile.cmt == G_TX_WRAP || tile.cmt == G_TX_CLAMP) &&
-            tile.uls == 0 && tile.ult == 0) {
-            labPbrMaterial = FindKokiriLabPbrSurface(mRdp->loaded_texture[tile.tmem_index].raw_tex_metadata,
-                                                     tex_width[0], tex_height[0], tex_width2[0], tex_height2[0],
-                                                     tile.cmt == G_TX_CLAMP, texture_edge);
+        if (ValidSurfaceMaterialSampler(tile.cms) && ValidSurfaceMaterialSampler(tile.cmt) && tile.uls == 0 &&
+            tile.ult == 0) {
+            labPbrMaterial = FindSurfaceMaterial(mRdp->loaded_texture[tile.tmem_index].raw_tex_metadata,
+                                                tex_width[0], tex_height[0], tex_width2[0], tex_height2[0],
+                                                SurfaceMaterialSamplerFlags(tile.cms, tile.cmt, texture_edge));
         }
-        if (labPbrMaterial != KokiriLabPbrMaterial::None &&
-            ReadKokiriLabPbrLighting(mRsp->P_matrix, labPbrLighting) &&
-            PrepareKokiriLabPbr(*kokiriLabPbr.renderer, labPbrMaterial)) {
-            const uint64_t id = shaderOptions | KokiriLabPbrShaderBit;
-            const auto key = std::make_pair(comb->shader_id0, id);
-            if (!kokiriLabPbrRefused.contains(key)) {
-                prg = mRapi->LookupShader(comb->shader_id0, id);
-                if (!prg) {
-                    Flush();
-                    prg = LookupOrCreateShaderProgram(comb->shader_id0, id);
-                    if (!prg)
-                        kokiriLabPbrRefused.insert(key);
+        if (labPbrMaterial != SurfaceMaterialId{ 0 } &&
+            ReadSurfaceMaterialLighting(mRsp->P_matrix, labPbrLighting)) {
+            RefreshSurfaceMaterialMaps(
+                *surfaceMaterials.renderer, [](void* interpreter) { static_cast<Interpreter*>(interpreter)->Flush(); },
+                this);
+            if (PrepareSurfaceMaterial(*surfaceMaterials.renderer, labPbrMaterial)) {
+                const uint64_t id = shaderOptions | SurfaceMaterialShaderBit;
+                const auto key = std::make_pair(comb->shader_id0, id);
+                if (!surfaceMaterialRefused.contains(key)) {
+                    prg = mRapi->LookupShader(comb->shader_id0, id);
+                    if (!prg) {
+                        Flush();
+                        prg = LookupOrCreateShaderProgram(comb->shader_id0, id);
+                        if (!prg)
+                            surfaceMaterialRefused.insert(key);
+                    }
                 }
             }
         }
     }
     const bool useLabPbr = prg != nullptr;
     if (!useLabPbr)
-        labPbrMaterial = KokiriLabPbrMaterial::None;
+        labPbrMaterial = SurfaceMaterialId{ 0 };
 #endif
     if (prg == NULL) {
         prg = comb->prg[tm];
@@ -2689,22 +2721,19 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         mRenderingState.alpha_blend = use_alpha;
     }
 #if defined(_WIN32) && defined(ENABLE_DX11)
-    if (labPbrMaterial != KokiriLabPbrMaterial::None) {
-        if (kokiriLabPbr.batchMaterial != labPbrMaterial ||
-            std::memcmp(&kokiriLabPbr.lighting, &labPbrLighting, sizeof(labPbrLighting)) != 0) {
+    if (labPbrMaterial != SurfaceMaterialId{ 0 }) {
+        if (surfaceMaterials.batchMaterial != labPbrMaterial ||
+            std::memcmp(&surfaceMaterials.lighting, &labPbrLighting, sizeof(labPbrLighting)) != 0) {
             Flush();
-            kokiriLabPbr.lighting = labPbrLighting;
+            surfaceMaterials.lighting = labPbrLighting;
         }
 
-        const auto index = static_cast<size_t>(labPbrMaterial);
-        if (!kokiriLabPbrReported[index]) {
-            SPDLOG_INFO("Fast3D LabPBR: material nativo em {}, eye=({}, {}, {})",
-                        KokiriLabPbrSurfaces[index].texture, labPbrLighting.eye[0],
+        if (surfaceMaterialReported.insert(labPbrMaterial).second) {
+            SPDLOG_INFO("Fast3D LabPBR: material {} em uso, eye=({}, {}, {})", labPbrMaterial, labPbrLighting.eye[0],
                         labPbrLighting.eye[1], labPbrLighting.eye[2]);
-            kokiriLabPbrReported[index] = true;
         }
     }
-    kokiriLabPbr.batchMaterial = labPbrMaterial;
+    surfaceMaterials.batchMaterial = labPbrMaterial;
 #endif
     uint8_t numInputs;
     bool usedTextures[2];
@@ -4908,25 +4937,25 @@ static bool gfx_world_postprocess(F3DGfx** command) {
     auto gfx = mInstance.lock();
     switch ((*command)->words.w0 & 0xFFu) {
 #if defined(_WIN32) && defined(ENABLE_DX11)
-        case FAST_WORLD_KOKIRI_LABPBR_BEGIN: {
-            if (kokiriLabPbr.armed)
+        case FAST_WORLD_SURFACE_MATERIALS_BEGIN: {
+            if (surfaceMaterials.armed)
                 gfx->Flush();
-            kokiriLabPbr.armed = kokiriLabPbr.renderer && !gfx->mFbActive;
-            if (kokiriLabPbr.armed) {
-                kokiriLabPbr.vertices.fill(false);
+            surfaceMaterials.armed = surfaceMaterials.renderer && !gfx->mFbActive;
+            if (surfaceMaterials.armed) {
+                surfaceMaterials.vertices.fill(false);
                 const auto packed = static_cast<uint32_t>((*command)->words.w1);
                 for (unsigned i = 0; i < 3; ++i) {
                     const int component = (packed >> (i * 10)) & 0x3FFu;
-                    kokiriLabPbr.sun[i] = static_cast<float>(component < 512 ? component : component - 1024);
+                    surfaceMaterials.sun[i] = static_cast<float>(component < 512 ? component : component - 1024);
                 }
             }
             return false;
         }
-        case FAST_WORLD_KOKIRI_LABPBR_END:
-            if (kokiriLabPbr.armed)
+        case FAST_WORLD_SURFACE_MATERIALS_END:
+            if (surfaceMaterials.armed)
                 gfx->Flush();
-            kokiriLabPbr.armed = false;
-            kokiriLabPbr.batchMaterial = KokiriLabPbrMaterial::None;
+            surfaceMaterials.armed = false;
+            surfaceMaterials.batchMaterial = SurfaceMaterialId{ 0 };
             return false;
 #endif
         case FAST_WORLD_WATER_BEGIN: {
@@ -6892,11 +6921,12 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     worldFogSun = {};
 #endif
 #if defined(_WIN32) && defined(ENABLE_DX11)
-    kokiriLabPbr = {};
-    if (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(FAST_KOKIRI_LABPBR_CVAR, 0) != 0)
-        kokiriLabPbr.renderer = dynamic_cast<GfxRenderingAPIDX11*>(mRapi);
+    surfaceMaterials = {};
+    // Arma só com provider do host instalado (linkspan.oot.materials); o host não liga isto por CVar.
+    if (SurfaceMaterialsAvailable())
+        surfaceMaterials.renderer = dynamic_cast<GfxRenderingAPIDX11*>(mRapi);
     else
-        kokiriLabPbrReported.fill(false);
+        surfaceMaterialReported.clear();
 #endif
     waterArmed = false;
     waterFrame = {};

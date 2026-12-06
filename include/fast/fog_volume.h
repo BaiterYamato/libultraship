@@ -68,6 +68,10 @@ typedef struct FastFogFlow {
     float raisedFraction[FAST_FOG_GRID_SIDE * FAST_FOG_GRID_SIDE];
     float upperRaisedFraction[FAST_FOG_GRID_SIDE * FAST_FOG_GRID_SIDE];
     float maxRaisedFraction;
+    /* Upper-air profile, read with Fast::AirProfileFlowFlag (fog_air_profile.h). */
+    float air[4];   /* half height, sun anisotropy, beam gain, shaft strength */
+    float shaft[4]; /* opening center X, Z, radius X, Z */
+    float shaftHeight;
 } FastFogFlow;
 
 #ifdef __cplusplus

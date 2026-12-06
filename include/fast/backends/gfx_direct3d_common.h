@@ -485,8 +485,8 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     FilteringMode mCurrentFilterMode = FILTER_NONE;
     // R018: cache shared sampler descriptors; HUD/world switches never allocate
     // a new sampler after the corresponding descriptor has been seen once.
-    bool mTextureMipmaps = true;
-    uint32_t mTextureAnisotropy = 8;
+    bool mTextureMipmaps = false;
+    uint32_t mTextureAnisotropy = 1;
     std::map<uint32_t, Microsoft::WRL::ComPtr<ID3D11SamplerState>> mTextureSamplerCache;
     void UpdateTextureSampler(TextureData& texture, bool mipmaps);
 

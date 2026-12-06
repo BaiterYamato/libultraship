@@ -65,8 +65,9 @@ cbuffer FogConstants : register(b0) {
     float4 sunRadiance;
     float4 detailBounds; // x min, z min, x max, z max of the nested fine grid
     float4 detailGrid;   // width, depth, blend band, flow cap in u per cycle (> 0.5 = nested grid on)
-    float4 solarStyle;   // x: Kokiri upper fog sunlight gain, y: canopy shaft strength
+    float4 solarStyle;   // x: upper-air sunlight gain, y: shaft strength, z: shaft opening height (world Y)
     float4 upscaleTuning; // x: upscale tolerance mode (gDeveloperTools.FogUpscaleTolerance), y: heatmap (FogUpscaleHeatmap)
+    float4 shaftAperture; // shaft opening center X, Z and radius X, Z from the provider's air profile
 };
 
 cbuffer FogTemporalConstants : register(b1) {
@@ -194,7 +195,8 @@ float CliffSplitGate(float4 weights, float4 densities, float4 floors, float floo
     float4 slope = (floors - floorY) / max(min(spacing.x, spacing.y), 1.0);
     float slopeVariance = dot(weights * densities, slope * slope) / max(density, 0.0001);
     return smoothstep(0.03, 0.09, slopeVariance);
-}
+})hlsl"
+R"hlsl(
 
 // Floor of each corner's layer once the cell splits. A cell against a wall splits because of the corner on top of
 // it, and the corners down on the ramp beside it used to keep one flat sheet each: a saw of teeth along the foot of
@@ -392,11 +394,10 @@ struct FlowPhases {
     float wA, wB, norm, tA, tB;
     float2 shiftA, shiftB;
 };
-
-// visual.z: flow-map clock in cycles, modulo 64 (the noise period). visual.w: seconds per cycle.
-// Each phase restarts while its weight is zero and jumps to a new noise offset, so no cycle repeats.
 )hlsl"
 R"hlsl(
+// visual.z: flow-map clock in cycles, modulo 64 (the noise period). visual.w: seconds per cycle.
+// Each phase restarts while its weight is zero and jumps to a new noise offset, so no cycle repeats.
 FlowPhases FogFlowPhases() {
     FlowPhases f;
     float s = visual.z;
@@ -808,11 +809,11 @@ R"hlsl(
                 float upperPhase = airSunPhase;
                 [branch]
                 if (shaftStrength > 0.0 && visibility > 0.0) {
-                    // Trace toward the sun through an opening above Kokiri's pond. The existing
-                    // solar shadow map still clips it against the scene geometry.
-                    const float canopyHeight = 285.0;
-                    const float2 opening = float2(1100.0, 405.0);
-                    const float2 radius = float2(56.0, 34.0);
+                    // Trace toward the sun through the opening the provider set in its air profile. The
+                    // existing solar shadow map still clips it against the scene geometry.
+                    const float canopyHeight = solarStyle.z;
+                    const float2 opening = shaftAperture.xy;
+                    const float2 radius = shaftAperture.zw;
                     const float2 aperture = (samplePoint.xz + (canopyHeight - samplePoint.y) * canopySlope - opening)
                                             / radius;
                     const float edge = 1.0 - smoothstep(0.06, 1.0, dot(aperture, aperture));
