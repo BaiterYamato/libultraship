@@ -52,7 +52,7 @@
 
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/interpreter.h"
-#include "fast/labpbr_kokiri.h"
+#include "fast/surface_materials.h"
 
 #include <utility>
 #include "fast/fog_volume.h"
@@ -87,7 +87,7 @@ static std::string BuildDirect3DShader(size_t& numFloats, const CCFeatures& ccFe
 
 namespace {
 
-struct KokiriLabPbrMaterialTarget {
+struct SurfaceMaterialTarget {
     std::array<ComPtr<ID3D11RenderTargetView>, 2> targets;
     std::array<ComPtr<ID3D11ShaderResourceView>, 2> views;
     ID3D11DeviceContext* context = nullptr;
@@ -100,46 +100,47 @@ struct KokiriLabPbrMaterialTarget {
 };
 
 // Failed map loads (missing or invalid _n/_s pair) are retried on the render thread: back off 1, 2, 4... up to 30 s.
-constexpr std::chrono::seconds KokiriLabPbrMapRetryInitial{1};
-constexpr std::chrono::seconds KokiriLabPbrMapRetryMax{30};
+constexpr std::chrono::seconds SurfaceMaterialMapRetryInitial{1};
+constexpr std::chrono::seconds SurfaceMaterialMapRetryMax{30};
 
-struct KokiriLabPbrMaps {
+struct SurfaceMaterialMaps {
     ComPtr<ID3D11ShaderResourceView> normal;
     ComPtr<ID3D11ShaderResourceView> specular;
     std::chrono::steady_clock::time_point retryAt{};
-    std::chrono::seconds retryDelay = KokiriLabPbrMapRetryInitial;
+    std::chrono::seconds retryDelay = SurfaceMaterialMapRetryInitial;
     bool loadFailureReported = false;
 };
 
-struct KokiriLabPbrDevice {
+struct SurfaceMaterialDevice {
     ID3D11Device* device = nullptr;
-    std::array<KokiriLabPbrMaps, KokiriLabPbrSurfaces.size()> maps;
+    std::unordered_map<SurfaceMaterialId, SurfaceMaterialMaps> maps;
+    uint64_t mapsGeneration = 0;
     ComPtr<ID3D11Buffer> constantBuffer;
     ComPtr<ID3D11SamplerState> sampler;
     std::map<std::pair<uint64_t, uint64_t>, std::optional<ShaderProgramD3D11>> shaders;
     std::map<const ShaderProgramD3D11*, ComPtr<ID3D11PixelShader>> sampleShaders;
     // Programs of a replaced device; the renderer may still reference them until the interpreter reloads a shader.
     std::map<std::pair<uint64_t, uint64_t>, std::optional<ShaderProgramD3D11>> retiredShaders;
-    KokiriLabPbrMaterialTarget material;
+    SurfaceMaterialTarget material;
 };
 
-using KokiriLabPbrRegistry = std::map<const GfxRenderingAPIDX11*, KokiriLabPbrDevice>;
+using SurfaceMaterialRegistry = std::map<const GfxRenderingAPIDX11*, SurfaceMaterialDevice>;
 // The last renderer releases this registry. A namespace-scope map can be
 // destroyed before the renderer during shutdown across translation units.
-KokiriLabPbrRegistry* kokiriLabPbrDevices = nullptr;
+SurfaceMaterialRegistry* surfaceMaterialDevices = nullptr;
 
-KokiriLabPbrDevice* FindKokiriLabPbrDevice(const GfxRenderingAPIDX11* renderer) {
-    if (!kokiriLabPbrDevices)
+SurfaceMaterialDevice* FindSurfaceMaterialDevice(const GfxRenderingAPIDX11* renderer) {
+    if (!surfaceMaterialDevices)
         return nullptr;
-    const auto entry = kokiriLabPbrDevices->find(renderer);
-    return entry == kokiriLabPbrDevices->end() ? nullptr : &entry->second;
+    const auto entry = surfaceMaterialDevices->find(renderer);
+    return entry == surfaceMaterialDevices->end() ? nullptr : &entry->second;
 }
-thread_local KokiriLabPbrLighting kokiriLabPbrLighting{};
-thread_local KokiriLabPbrMaterial kokiriLabPbrMaterial = KokiriLabPbrMaterial::None;
-static_assert(sizeof(KokiriLabPbrLighting) == 32);
+thread_local SurfaceMaterialLighting surfaceMaterialLighting{};
+thread_local SurfaceMaterialId surfaceMaterialSelected = SurfaceMaterialId{ 0 };
+static_assert(sizeof(SurfaceMaterialLighting) == 32);
 
-bool KokiriLabPbrMaterialBufferEnabled() {
-    return Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(FAST_KOKIRI_LABPBR_BUFFER_CVAR, 0) != 0;
+bool SurfaceMaterialBufferEnabled() {
+    return Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(FAST_SURFACE_MATERIAL_BUFFER_CVAR, 0) != 0;
 }
 
 // Nested-grid detail advection cap. The default is the original 120 u per 72-tick cycle, expressed as a speed.
@@ -150,14 +151,14 @@ constexpr int32_t FogFlowDetailMinSpeed = 5;
 constexpr int32_t FogFlowDetailMaxSpeedLimit = 200;
 constexpr const char* FogFlowCycleTicksCVar = "gDeveloperTools.FogFlowCycleTicks";
 
-constexpr const char* KokiriLabPbrMaterialBufferMaxMiBCVar = "gDeveloperTools.KokiriLabPbrMaterialBufferMaxMiB";
-constexpr int32_t KokiriLabPbrMaterialBufferMaxMiBDefault = 1024;
-constexpr uint64_t KokiriLabPbrBytesPerSample = 16 + 8; // R32G32B32A32_FLOAT + R16G16B16A16_FLOAT
+constexpr const char* SurfaceMaterialBufferMaxMiBCVar = "gDeveloperTools.SurfaceMaterialBufferMaxMiB";
+constexpr int32_t SurfaceMaterialBufferMaxMiBDefault = 1024;
+constexpr uint64_t SurfaceMaterialBytesPerSample = 16 + 8; // R32G32B32A32_FLOAT + R16G16B16A16_FLOAT
 constexpr uint64_t BytesPerMiB = 1024 * 1024;
 
 // The single material target follows the current framebuffer, so alternating framebuffers would recreate it on every
 // switch; log each size/MSAA/outcome once (remembers the last 8 combinations logged). Render thread only.
-bool KokiriLabPbrMaterialLogOnce(const KokiriLabPbrMaterialTarget& material, int outcome) {
+bool SurfaceMaterialLogOnce(const SurfaceMaterialTarget& material, int outcome) {
     static std::array<uint64_t, 8> logged{};
     static size_t next = 0;
     const uint64_t key = (static_cast<uint64_t>(material.width) << 40) | (static_cast<uint64_t>(material.height) << 16) |
@@ -170,17 +171,17 @@ bool KokiriLabPbrMaterialLogOnce(const KokiriLabPbrMaterialTarget& material, int
     return true;
 }
 
-bool CreateKokiriLabPbrMaterialTargets(ID3D11Device& device, KokiriLabPbrMaterialTarget& material) {
+bool CreateSurfaceMaterialTargets(ID3D11Device& device, SurfaceMaterialTarget& material) {
     const uint64_t estimatedBytes = static_cast<uint64_t>(material.width) * material.height *
-                                    std::max<uint32_t>(material.samples.Count, 1) * KokiriLabPbrBytesPerSample;
+                                    std::max<uint32_t>(material.samples.Count, 1) * SurfaceMaterialBytesPerSample;
     const int32_t maxMiB = std::max(0, Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(
-                                           KokiriLabPbrMaterialBufferMaxMiBCVar, KokiriLabPbrMaterialBufferMaxMiBDefault));
+                                           SurfaceMaterialBufferMaxMiBCVar, SurfaceMaterialBufferMaxMiBDefault));
     if (estimatedBytes > static_cast<uint64_t>(maxMiB) * BytesPerMiB) {
-        if (KokiriLabPbrMaterialLogOnce(material, 1))
-            SPDLOG_WARN("LabPBR Kokiri: buffer de material recusado, {}x{} MSAA {}x pediria ~{} MiB (teto {} MiB). "
+        if (SurfaceMaterialLogOnce(material, 1))
+            SPDLOG_WARN("LabPBR: buffer de material recusado, {}x{} MSAA {}x pediria ~{} MiB (teto {} MiB). "
                         "Para permitir, suba a CVar {} (vale ao mudar resolução/MSAA ou reiniciar).",
                         material.width, material.height, material.samples.Count, estimatedBytes / BytesPerMiB, maxMiB,
-                        KokiriLabPbrMaterialBufferMaxMiBCVar);
+                        SurfaceMaterialBufferMaxMiBCVar);
         return false;
     }
 
@@ -203,8 +204,8 @@ bool CreateKokiriLabPbrMaterialTargets(ID3D11Device& device, KokiriLabPbrMateria
             if (FAILED(device.CheckFormatSupport(desc.Format, &support)) || (support & flags) != flags ||
                 FAILED(device.CheckMultisampleQualityLevels(desc.Format, desc.SampleDesc.Count, &levels)) ||
                 desc.SampleDesc.Quality >= levels) {
-                if (KokiriLabPbrMaterialLogOnce(material, 2))
-                    SPDLOG_WARN("LabPBR Kokiri: formato {} sem suporte a MSAA {}x; buffer de material indisponível.",
+                if (SurfaceMaterialLogOnce(material, 2))
+                    SPDLOG_WARN("LabPBR: formato {} sem suporte a MSAA {}x; buffer de material indisponível.",
                                 static_cast<int>(desc.Format), desc.SampleDesc.Count);
                 return false;
             }
@@ -213,30 +214,30 @@ bool CreateKokiriLabPbrMaterialTargets(ID3D11Device& device, KokiriLabPbrMateria
         if (FAILED(device.CreateTexture2D(&desc, nullptr, texture.GetAddressOf())) ||
             FAILED(device.CreateRenderTargetView(texture.Get(), nullptr, targets[i].GetAddressOf())) ||
             FAILED(device.CreateShaderResourceView(texture.Get(), nullptr, views[i].GetAddressOf()))) {
-            if (KokiriLabPbrMaterialLogOnce(material, 3))
-                SPDLOG_WARN("LabPBR Kokiri: falha ao criar o alvo de material {} ({}x{} MSAA {}x).", i,
+            if (SurfaceMaterialLogOnce(material, 3))
+                SPDLOG_WARN("LabPBR: falha ao criar o alvo de material {} ({}x{} MSAA {}x).", i,
                             material.width, material.height, material.samples.Count);
             return false;
         }
     }
     material.targets = std::move(targets);
     material.views = std::move(views);
-    if (KokiriLabPbrMaterialLogOnce(material, 0))
-        SPDLOG_INFO("LabPBR Kokiri: buffer de material alocado, {}x{} MSAA {}x, ~{} MiB.", material.width,
+    if (SurfaceMaterialLogOnce(material, 0))
+        SPDLOG_INFO("LabPBR: buffer de material alocado, {}x{} MSAA {}x, ~{} MiB.", material.width,
                     material.height, material.samples.Count, estimatedBytes / BytesPerMiB);
     return true;
 }
 
-// The shader-pack passes bind their inputs in PS slots 0..PolicromaV3MaxInputs-1 (16), so only those can hold the
+// The shader-pack passes bind their inputs in PS slots 0..15 (MaxPassInputs), so only those can hold the
 // borrowed views; querying all 128 slots would AddRef/Release 128 times per material draw.
-constexpr UINT KokiriLabPbrMaterialConsumerSlots = 16;
+constexpr UINT SurfaceMaterialConsumerSlots = 16;
 
 // The borrowed views are PS inputs to the world-pass consumer. Leave their bindings alone if a
 // draw reaches this point while the consumer still has the view bound.
-bool KokiriLabPbrMaterialViewInUse(ID3D11DeviceContext& context, const KokiriLabPbrMaterialTarget& material) {
+bool SurfaceMaterialViewInUse(ID3D11DeviceContext& context, const SurfaceMaterialTarget& material) {
     if (!material.views[0] && !material.views[1])
         return false;
-    std::array<ID3D11ShaderResourceView*, KokiriLabPbrMaterialConsumerSlots> views{};
+    std::array<ID3D11ShaderResourceView*, SurfaceMaterialConsumerSlots> views{};
     context.PSGetShaderResources(0, static_cast<UINT>(views.size()), views.data());
     bool inUse = false;
     for (auto* view : views) {
@@ -248,8 +249,8 @@ bool KokiriLabPbrMaterialViewInUse(ID3D11DeviceContext& context, const KokiriLab
     return inUse;
 }
 
-bool PrepareKokiriLabPbrMaterialTargets(ID3D11DeviceContext& context, ID3D11Device& device,
-                                       KokiriLabPbrMaterialTarget& material, const D3D11_TEXTURE2D_DESC& desc,
+bool PrepareSurfaceMaterialTargets(ID3D11DeviceContext& context, ID3D11Device& device,
+                                       SurfaceMaterialTarget& material, const D3D11_TEXTURE2D_DESC& desc,
                                        ID3D11RenderTargetView* expectedColor, ID3D11DepthStencilView* expectedDepth,
                                        ComPtr<ID3D11RenderTargetView>& color, ComPtr<ID3D11DepthStencilView>& depth) {
     if (desc.Width == 0 || desc.Height == 0 || !expectedColor || !expectedDepth)
@@ -269,7 +270,7 @@ bool PrepareKokiriLabPbrMaterialTargets(ID3D11DeviceContext& context, ID3D11Devi
         return false;
 
     // Check before anything is released: a target still bound as SRV must not be recreated or bound as RTV.
-    if (KokiriLabPbrMaterialViewInUse(context, material))
+    if (SurfaceMaterialViewInUse(context, material))
         return false;
 
     if (material.context != &context || material.width != desc.Width || material.height != desc.Height ||
@@ -279,7 +280,7 @@ bool PrepareKokiriLabPbrMaterialTargets(ID3D11DeviceContext& context, ID3D11Devi
         material.width = desc.Width;
         material.height = desc.Height;
         material.samples = desc.SampleDesc;
-        CreateKokiriLabPbrMaterialTargets(device, material); // a causa da falha é registrada lá
+        CreateSurfaceMaterialTargets(device, material); // a causa da falha é registrada lá
     }
     if (!material.targets[0])
         return false;
@@ -300,21 +301,12 @@ bool PrepareKokiriLabPbrMaterialTargets(ID3D11DeviceContext& context, ID3D11Devi
     return true;
 }
 
-bool LoadKokiriLabPbrMap(ID3D11Device* device, const std::filesystem::path& path,
-                         ID3D11ShaderResourceView** view) {
+bool LoadSurfaceMaterialMap(ID3D11Device* device, const std::vector<uint8_t>& png, ID3D11ShaderResourceView** view) {
     constexpr size_t maxFileBytes = 1024 * 1024;
     constexpr int maxDimension = 2048;
-    std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
-    if (error || size < 8 || size > maxFileBytes)
+    if (png.size() < 8 || png.size() > maxFileBytes || std::memcmp(png.data(), "\x89PNG\r\n\x1a\n", 8) != 0)
         return false;
-
-    std::ifstream input(path, std::ios::binary);
-    std::vector<stbi_uc> bytes(static_cast<size_t>(size));
-    if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())) ||
-        input.peek() != EOF || std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8) != 0)
-        return false;
-
+    const std::vector<stbi_uc>& bytes = png;
     const auto length = static_cast<int>(bytes.size());
     int width = 0, height = 0, channels = 0;
     if (!stbi_info_from_memory(bytes.data(), length, &width, &height, &channels) ||
@@ -343,21 +335,15 @@ bool LoadKokiriLabPbrMap(ID3D11Device* device, const std::filesystem::path& path
            SUCCEEDED(device->CreateShaderResourceView(texture.Get(), nullptr, view));
 }
 
-bool LoadKokiriLabPbrMaps(ID3D11Device* device, const char* stem, KokiriLabPbrMaps& maps) {
-    const auto appDirectory = Ship::Context::GetAppDirectoryPath();
-    if (appDirectory.empty())
-        return false;
-    const std::u8string utf8Directory(appDirectory.begin(), appDirectory.end());
-    const auto directory = std::filesystem::path(utf8Directory) / "materials";
-    const auto normalPath = directory / (std::string(stem) + "_n.png");
-    const auto specularPath = directory / (std::string(stem) + "_s.png");
-    // Both files must exist before paying for a PNG decode: a lone _n.png would otherwise be decoded and dropped.
-    std::error_code error;
-    if (!std::filesystem::exists(normalPath, error) || !std::filesystem::exists(specularPath, error))
+// Os dois mapas vêm do pacote do mod pelo provider do host; nada é lido de pastas ao lado do executável.
+bool LoadSurfaceMaterialMaps(ID3D11Device* device, SurfaceMaterialId material, SurfaceMaterialMaps& maps) {
+    const auto& provider = GetSurfaceMaterialProvider();
+    std::vector<uint8_t> normalPng, specularPng;
+    if (!provider.loadMap || !provider.loadMap(material, false, normalPng) || !provider.loadMap(material, true, specularPng))
         return false;
     ComPtr<ID3D11ShaderResourceView> normal, specular;
-    if (!LoadKokiriLabPbrMap(device, normalPath, normal.GetAddressOf()) ||
-        !LoadKokiriLabPbrMap(device, specularPath, specular.GetAddressOf()))
+    if (!LoadSurfaceMaterialMap(device, normalPng, normal.GetAddressOf()) ||
+        !LoadSurfaceMaterialMap(device, specularPng, specular.GetAddressOf()))
         return false;
 
     maps.normal = std::move(normal);
@@ -365,9 +351,9 @@ bool LoadKokiriLabPbrMaps(ID3D11Device* device, const char* stem, KokiriLabPbrMa
     return true;
 }
 
-bool CreateKokiriLabPbrResources(ID3D11Device* device, KokiriLabPbrDevice& state) {
+bool CreateSurfaceMaterialResources(ID3D11Device* device, SurfaceMaterialDevice& state) {
     D3D11_BUFFER_DESC constantDesc{};
-    constantDesc.ByteWidth = sizeof(KokiriLabPbrLighting);
+    constantDesc.ByteWidth = sizeof(SurfaceMaterialLighting);
     constantDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     ComPtr<ID3D11Buffer> constants;
     if (FAILED(device->CreateBuffer(&constantDesc, nullptr, constants.GetAddressOf())))
@@ -536,17 +522,71 @@ HRESULT WINAPI CachedD3DCompile(LPCVOID data, SIZE_T size, LPCSTR name, const D3
 
 } // namespace
 
-bool PrepareKokiriLabPbr(GfxRenderingAPIDX11& renderer, KokiriLabPbrMaterial material) {
-    const auto index = static_cast<size_t>(material);
-    if (index >= KokiriLabPbrSurfaces.size())
+namespace {
+SurfaceMaterialProvider surfaceMaterialProvider;
+std::atomic<uint64_t> surfaceMaterialGeneration{ 1 };
+} // namespace
+
+void SetSurfaceMaterialProvider(const SurfaceMaterialProvider& provider) {
+    surfaceMaterialProvider = provider;
+    InvalidateSurfaceMaterialMaps();
+}
+
+bool SurfaceMaterialsAvailable() {
+    return surfaceMaterialProvider.resolve && surfaceMaterialProvider.loadMap;
+}
+
+const SurfaceMaterialProvider& GetSurfaceMaterialProvider() {
+    return surfaceMaterialProvider;
+}
+
+void InvalidateSurfaceMaterialMaps() {
+    surfaceMaterialGeneration.fetch_add(1);
+}
+
+namespace {
+template <typename Maps, typename Flush>
+constexpr void ApplyMapGeneration(uint64_t& current, uint64_t next, Maps& maps, Flush flush) {
+    if (current == next)
+        return;
+    // Finish the pending draw while this generation's maps are still available.
+    flush();
+    maps.clear();
+    current = next;
+}
+
+static_assert([] {
+    struct MapProbe {
+        bool bound = true;
+        constexpr void clear() { bound = false; }
+    } maps;
+    uint64_t generation = 1;
+    unsigned draws = 0;
+    auto flush = [&] { draws += maps.bound; };
+    ApplyMapGeneration(generation, 1, maps, flush);
+    if (draws || !maps.bound)
+        return false;
+    ApplyMapGeneration(generation, 2, maps, flush);
+    return draws == 1 && !maps.bound && generation == 2;
+}(), "a pending draw consumes the old surface material before invalidation clears its maps");
+} // namespace
+
+void RefreshSurfaceMaterialMaps(GfxRenderingAPIDX11& renderer, void (*flush)(void*), void* interpreter) {
+    if (auto* state = FindSurfaceMaterialDevice(&renderer))
+        ApplyMapGeneration(state->mapsGeneration, surfaceMaterialGeneration.load(), state->maps,
+                           [&] { flush(interpreter); });
+}
+
+bool PrepareSurfaceMaterial(GfxRenderingAPIDX11& renderer, SurfaceMaterialId material) {
+    if (!material)
         return false;
 
     auto* device = renderer.mDevice.Get();
     if (!device || !renderer.mContext)
         return false;
-    if (!kokiriLabPbrDevices)
-        kokiriLabPbrDevices = new KokiriLabPbrRegistry;
-    auto& state = (*kokiriLabPbrDevices)[&renderer];
+    if (!surfaceMaterialDevices)
+        surfaceMaterialDevices = new SurfaceMaterialRegistry;
+    auto& state = (*surfaceMaterialDevices)[&renderer];
     if (state.device != device) {
         // mShaderProgram/mLastShaderProgram (private to the renderer) can point at nodes of state.shaders. Keep those
         // nodes alive, since the reset cannot null the pointers; ClearShaderCache drops them for the same reason.
@@ -554,41 +594,41 @@ bool PrepareKokiriLabPbr(GfxRenderingAPIDX11& renderer, KokiriLabPbrMaterial mat
         state = {};
         state.retiredShaders = std::move(retired);
         state.device = device;
+        state.mapsGeneration = surfaceMaterialGeneration.load();
     }
-    auto& maps = state.maps[index];
+    auto& maps = state.maps[material];
     if (maps.normal)
         return true;
 
     const auto now = std::chrono::steady_clock::now();
     if (now < maps.retryAt)
         return false;
-    const auto* stem = KokiriLabPbrSurfaces[index].maps;
-    if ((state.constantBuffer || CreateKokiriLabPbrResources(device, state)) &&
-        LoadKokiriLabPbrMaps(device, stem, maps)) {
-        SPDLOG_INFO("LabPBR Kokiri: mapas locais carregados para {}.", stem);
+    if ((state.constantBuffer || CreateSurfaceMaterialResources(device, state)) &&
+        LoadSurfaceMaterialMaps(device, material, maps)) {
+        SPDLOG_INFO("LabPBR: mapas do material {} carregados.", material);
         return true;
     }
     maps.retryAt = now + maps.retryDelay;
-    maps.retryDelay = std::min(maps.retryDelay * 2, KokiriLabPbrMapRetryMax);
+    maps.retryDelay = std::min(maps.retryDelay * 2, SurfaceMaterialMapRetryMax);
     if (!maps.loadFailureReported) {
-        SPDLOG_WARN("LabPBR Kokiri indisponível para {}: confira o par _n e _s em materials/.", stem);
+        SPDLOG_WARN("LabPBR indisponível para o material {}: o mod não entregou o par de PNG _n e _s.", material);
         maps.loadFailureReported = true;
     }
     return false;
 }
 
-void SetKokiriLabPbrDraw(KokiriLabPbrMaterial material, const KokiriLabPbrLighting& lighting) {
-    kokiriLabPbrMaterial = material;
-    kokiriLabPbrLighting = lighting;
+void SetSurfaceMaterialDraw(SurfaceMaterialId material, const SurfaceMaterialLighting& lighting) {
+    surfaceMaterialSelected = material;
+    surfaceMaterialLighting = lighting;
 }
 
-KokiriLabPbrMaterialViews ReadKokiriLabPbrMaterialBuffer(ID3D11DeviceContext& context,
+SurfaceMaterialViews ReadSurfaceMaterialBuffer(ID3D11DeviceContext& context,
                                                        ID3D11RenderTargetView* color, ID3D11DepthStencilView* depth) {
-    if (!kokiriLabPbrDevices || !KokiriLabPbrMaterialBufferEnabled())
+    if (!surfaceMaterialDevices || !SurfaceMaterialBufferEnabled())
         return {};
 
     const auto replay = WorldPostProcessReplay();
-    for (const auto& entry : *kokiriLabPbrDevices) {
+    for (const auto& entry : *surfaceMaterialDevices) {
         const auto& material = entry.second.material;
         if (material.written && material.context == &context && material.replay == replay &&
             material.mainTarget == color && material.mainDepth == depth)
@@ -606,11 +646,11 @@ GfxRenderingAPIDX11::~GfxRenderingAPIDX11() {
         if (job.future.valid())
             job.future.wait();
     }
-    if (kokiriLabPbrDevices) {
-        kokiriLabPbrDevices->erase(this);
-        if (kokiriLabPbrDevices->empty()) {
-            delete kokiriLabPbrDevices;
-            kokiriLabPbrDevices = nullptr;
+    if (surfaceMaterialDevices) {
+        surfaceMaterialDevices->erase(this);
+        if (surfaceMaterialDevices->empty()) {
+            delete surfaceMaterialDevices;
+            surfaceMaterialDevices = nullptr;
         }
     }
 }
@@ -966,7 +1006,7 @@ void GfxRenderingAPIDX11::LoadShader(struct ShaderProgram* new_prg) {
 
 void GfxRenderingAPIDX11::ClearShaderCache() {
     mShaderProgramPool.clear();
-    if (auto* state = FindKokiriLabPbrDevice(this)) {
+    if (auto* state = FindSurfaceMaterialDevice(this)) {
         state->sampleShaders.clear();
         state->shaders.clear();
         state->retiredShaders.clear(); // ponteiros do renderer são anulados abaixo; solta o device antigo
@@ -977,11 +1017,11 @@ void GfxRenderingAPIDX11::ClearShaderCache() {
 
 struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shader_id0, uint64_t shader_id1) try {
     const auto key = std::make_pair(shader_id0, shader_id1);
-    const bool labPbr = (shader_id1 & KokiriLabPbrShaderBit) != 0;
-    KokiriLabPbrDevice* device = nullptr;
+    const bool labPbr = (shader_id1 & SurfaceMaterialShaderBit) != 0;
+    SurfaceMaterialDevice* device = nullptr;
     std::optional<ShaderProgramD3D11>* materialProgram = nullptr;
     if (labPbr) {
-        device = FindKokiriLabPbrDevice(this);
+        device = FindSurfaceMaterialDevice(this);
         if (!device || !device->constantBuffer)
             return nullptr;
         auto [program, inserted] = device->shaders.try_emplace(key);
@@ -1002,7 +1042,7 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
                                      mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode, labPbr);
     if (labPbr) {
         if (shader.find("MATERIAL_POS") == std::string::npos)
-            throw std::runtime_error("O soh.o2r não contém o shader LabPBR de Kokiri.");
+            throw std::runtime_error("O soh.o2r não contém o shader LabPBR.");
         if (numFloats > VBO_MAX_FLOATS_PER_VERTEX)
             throw std::runtime_error("O layout LabPBR excede o limite de vértices do Fast3D.");
     }
@@ -1168,23 +1208,23 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
                                                      nullptr, sampleShader.GetAddressOf()))) {
                 device->sampleShaders.emplace(prg, std::move(sampleShader));
             } else {
-                SPDLOG_WARN("LabPBR Kokiri: variante MSAA indisponível: {}",
+                SPDLOG_WARN("LabPBR: variante MSAA indisponível: {}",
                             diagnostic ? static_cast<const char*>(diagnostic->GetBufferPointer()) : "CreatePixelShader");
             }
         }
     }
     return (struct ShaderProgram*)(mShaderProgram = prg);
 } catch (const std::exception& error) {
-    if ((shader_id1 & KokiriLabPbrShaderBit) == 0)
+    if ((shader_id1 & SurfaceMaterialShaderBit) == 0)
         throw;
-    SPDLOG_WARN("LabPBR Kokiri: variante DX11 recusada, usando o shader original. {}", error.what());
+    SPDLOG_WARN("LabPBR: variante DX11 recusada, usando o shader original. {}", error.what());
     return nullptr;
 }
 
 struct ShaderProgram* GfxRenderingAPIDX11::LookupShader(uint64_t shader_id0, uint64_t shader_id1) {
     const auto key = std::make_pair(shader_id0, shader_id1);
-    if ((shader_id1 & KokiriLabPbrShaderBit) != 0) {
-        auto* device = FindKokiriLabPbrDevice(this);
+    if ((shader_id1 & SurfaceMaterialShaderBit) != 0) {
+        auto* device = FindSurfaceMaterialDevice(this);
         if (!device)
             return nullptr;
         auto& shaders = device->shaders;
@@ -1475,7 +1515,7 @@ void GfxRenderingAPIDX11::UploadTexture(const uint8_t* rgba32_buf, uint32_t widt
     // Framebuffers/RTs are created elsewhere and stay single-level resources.
     const bool generate_mips =
         !texture_data->is_framebuffer &&
-        Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger("gSettings.TextureMipmaps", 1) != 0;
+        Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger("gSettings.TextureMipmaps", 0) != 0;
     std::vector<MipGen::Level> levels;
     if (generate_mips) {
         levels = MipGen::Generate(rgba32_buf, width, height);
@@ -1811,45 +1851,50 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
         mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
 
-    if ((mShaderProgram->shader_id1 & KokiriLabPbrShaderBit) != 0) {
-        const auto selected = std::exchange(kokiriLabPbrMaterial, KokiriLabPbrMaterial::None);
-        auto* device = FindKokiriLabPbrDevice(this);
-        KokiriLabPbrMaterialTarget* materialTarget = nullptr;
+    if ((mShaderProgram->shader_id1 & SurfaceMaterialShaderBit) != 0) {
+        const auto selected = std::exchange(surfaceMaterialSelected, SurfaceMaterialId{ 0 });
+        auto* device = FindSurfaceMaterialDevice(this);
+        SurfaceMaterialTarget* materialTarget = nullptr;
         ID3D11PixelShader* sampleShader = nullptr;
         ComPtr<ID3D11RenderTargetView> oldColor;
         ComPtr<ID3D11DepthStencilView> oldDepth;
-        if (device && device->constantBuffer && selected != KokiriLabPbrMaterial::None) {
+        if (device && device->constantBuffer && selected != SurfaceMaterialId{ 0 }) {
             auto& material = *device;
-            const auto index = static_cast<size_t>(selected);
-            const auto& maps = material.maps[index];
-            const bool materialBlendSupported = (mShaderProgram->shader_id1 & SHADER_OPT(ALPHA)) == 0 ||
-                                                mFeatureLevel >= D3D_FEATURE_LEVEL_10_1;
-            if (materialBlendSupported && KokiriLabPbrMaterialBufferEnabled() && mCurrentDepthTest && mCurrentDepthMask &&
-                mCurrentFramebuffer >= 0 && static_cast<size_t>(mCurrentFramebuffer) < mFrameBuffers.size()) {
-                const auto& fb = mFrameBuffers[mCurrentFramebuffer];
-                const auto& color = mTextures[fb.texture_id];
-                const auto sample = material.sampleShaders.find(mShaderProgram);
-                if (fb.has_depth_buffer && color.texture &&
-                    (fb.msaa_level == 1 || (fb.msaa_level == 4 && sample != material.sampleShaders.end()))) {
-                    D3D11_TEXTURE2D_DESC desc{};
-                    color.texture->GetDesc(&desc);
-                    if (PrepareKokiriLabPbrMaterialTargets(*mContext.Get(), *mDevice.Get(), material.material, desc,
-                                                         fb.render_target_view.Get(), fb.depth_stencil_view.Get(),
-                                                         oldColor, oldDepth)) {
-                        materialTarget = &material.material;
-                        if (fb.msaa_level == 4)
-                            sampleShader = sample->second.Get();
+            const SurfaceMaterialMaps* maps = nullptr;
+            if (const auto found = material.maps.find(selected);
+                found != material.maps.end() && found->second.normal && found->second.specular) {
+                maps = &found->second;
+            }
+            if (maps) {
+                const bool materialBlendSupported = (mShaderProgram->shader_id1 & SHADER_OPT(ALPHA)) == 0 ||
+                                                    mFeatureLevel >= D3D_FEATURE_LEVEL_10_1;
+                if (materialBlendSupported && SurfaceMaterialBufferEnabled() && mCurrentDepthTest &&
+                    mCurrentDepthMask && mCurrentFramebuffer >= 0 &&
+                    static_cast<size_t>(mCurrentFramebuffer) < mFrameBuffers.size()) {
+                    const auto& fb = mFrameBuffers[mCurrentFramebuffer];
+                    const auto& color = mTextures[fb.texture_id];
+                    const auto sample = material.sampleShaders.find(mShaderProgram);
+                    if (fb.has_depth_buffer && color.texture &&
+                        (fb.msaa_level == 1 || (fb.msaa_level == 4 && sample != material.sampleShaders.end()))) {
+                        D3D11_TEXTURE2D_DESC desc{};
+                        color.texture->GetDesc(&desc);
+                        if (PrepareSurfaceMaterialTargets(*mContext.Get(), *mDevice.Get(), material.material, desc,
+                                                          fb.render_target_view.Get(), fb.depth_stencil_view.Get(),
+                                                          oldColor, oldDepth)) {
+                            materialTarget = &material.material;
+                            if (fb.msaa_level == 4)
+                                sampleShader = sample->second.Get();
+                        }
                     }
                 }
+                ID3D11ShaderResourceView* views[2] = { maps->normal.Get(), maps->specular.Get() };
+                auto lighting = surfaceMaterialLighting;
+                lighting.eye[3] = materialTarget ? 1.0f : 0.0f;
+                mContext->UpdateSubresource(material.constantBuffer.Get(), 0, nullptr, &lighting, 0, 0);
+                mContext->PSSetConstantBuffers(4, 1, material.constantBuffer.GetAddressOf());
+                mContext->PSSetShaderResources(6, 2, views);
+                mContext->PSSetSamplers(6, 1, material.sampler.GetAddressOf());
             }
-            ID3D11ShaderResourceView* views[2] = { maps.normal.Get(), maps.specular.Get() };
-            auto lighting = kokiriLabPbrLighting;
-            lighting.eye[3] = materialTarget ? 1.0f : 0.0f;
-            lighting.sun[3] = KokiriLabPbrSurfaces[index].clampT ? 1.0f : 0.0f;
-            mContext->UpdateSubresource(material.constantBuffer.Get(), 0, nullptr, &lighting, 0, 0);
-            mContext->PSSetConstantBuffers(4, 1, material.constantBuffer.GetAddressOf());
-            mContext->PSSetShaderResources(6, 2, views);
-            mContext->PSSetSamplers(6, 1, material.sampler.GetAddressOf());
         }
         if (sampleShader)
             mContext->PSSetShader(sampleShader, nullptr, 0);
@@ -1879,8 +1924,8 @@ void GfxRenderingAPIDX11::StartFrame() {
     BeginGpuFrameTiming();
     BeginFoliageDepthFrame();
     auto cvars = Ship::Context::GetRawInstance()->GetConsoleVariables();
-    const bool mipmaps = cvars->GetInteger("gSettings.TextureMipmaps", 1) != 0;
-    const int requested = cvars->GetInteger("gSettings.TextureAnisotropy", 8);
+    const bool mipmaps = cvars->GetInteger("gSettings.TextureMipmaps", 0) != 0;
+    const int requested = cvars->GetInteger("gSettings.TextureAnisotropy", 1);
     // Accept 1/2/4/8/16; other values round down after clamping.
     uint32_t anisotropy = 1;
     while (anisotropy < 16 && int(anisotropy * 2) <= requested) {

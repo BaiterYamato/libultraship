@@ -341,7 +341,7 @@ float3 LabPbrToSrgb(float3 color) {
 
 // Octahedral encoding of a signed world-space XYZ unit normal. Fold the Z<0
 // hemisphere at the XY diagonals, then remap the signed oct coordinates to [0,1].
-float2 EncodeKokiriLabPbrNormal(float3 normal) {
+float2 EncodeSurfaceMaterialNormal(float3 normal) {
     normal /= abs(normal.x) + abs(normal.y) + abs(normal.z);
     float2 oct = normal.xy;
     if (normal.z < 0.0) {
@@ -351,7 +351,7 @@ float2 EncodeKokiriLabPbrNormal(float3 normal) {
     return oct * 0.5 + 0.5;
 }
 
-float3 ShadeKokiriLabPbr(float3 original, float3 world, float2 uv, float2 sampleUv, float deviceDepth,
+float3 ShadeSurfaceMaterial(float3 original, float3 world, float2 uv, float2 sampleUv, float deviceDepth,
                          out float4 materialMark, out float4 materialSpecular) {
     materialMark = 0.0;
     materialSpecular = 0.0;
@@ -402,7 +402,7 @@ float3 ShadeKokiriLabPbr(float3 original, float3 world, float2 uv, float2 sample
     LabPbrMaterial material = DecodeLabPbr(color, normalAo, specular);
     float3 mappedN = normalize(material.normalTS.x * T + material.normalTS.y * B + material.normalTS.z * N);
     if (labPbrEye.w != 0.0) {
-        materialMark = float4(EncodeKokiriLabPbrNormal(mappedN), material.ambientOcclusion, deviceDepth + 1.0);
+        materialMark = float4(EncodeSurfaceMaterialNormal(mappedN), material.ambientOcclusion, deviceDepth + 1.0);
         materialSpecular = float4(material.f0, material.perceptualRoughness);
     }
     float3 L = labPbrSun.xyz * rsqrt(sunLengthSq);
@@ -557,7 +557,7 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
         @else
             float materialDepth = screenSpace.z;
         @end
-        texel.rgb = ShadeKokiriLabPbr(texel.rgb, input.materialPos, input.uv0, tc0, saturate(materialDepth),
+        texel.rgb = ShadeSurfaceMaterial(texel.rgb, input.materialPos, input.uv0, tc0, saturate(materialDepth),
                                      materialMark, materialSpecular);
     @end
 
