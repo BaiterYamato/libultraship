@@ -2599,8 +2599,9 @@ struct FogConstants {
     std::array<float, 4> sunRadiance;
     float detailBounds[4]; // x min, z min, x max, z max
     float detailGrid[4];   // width, depth, blend band, flow cap in u per cycle (> 0.5 = enabled)
-    float solarStyle[4];  // x: Kokiri upper fog sunlight gain, y: canopy shaft strength
+    float solarStyle[4];  // x: upper-air sunlight gain, y: shaft strength, z: shaft opening height (world Y)
     float upscaleTuning[4]; // x: upscale tolerance mode, y: heatmap; mirrors upscaleTuning in fog_volume_shader.h
+    float shaftAperture[4]; // shaft opening center X, Z and radius X, Z; mirrors shaftAperture in fog_volume_shader.h
 };
 static_assert(offsetof(FastFogVolume, cells) == sizeof(FogConstants::parameters));
 
@@ -4091,8 +4092,9 @@ void GfxRenderingAPIDX11::DrawFogVolume(const FastFogVolume& volume, const FastF
     constants.support[0] = useSupport ? 1.0f : 0.0f;
     constants.support[2] = fieldFraction;
     constants.support[3] = useUpper ? 1.0f : 0.0f;
-    if (useUpper && (flow->flags & KokiriAirFlowFlag))
-        constants.lighting[2] = KokiriAirHalfHeight;
+    const bool airFlow = useUpper && (flow->flags & AirProfileFlowFlag);
+    if (airFlow)
+        constants.lighting[2] = flow->air[0];
     // A/B knobs for the MSAA upscale cost (read every frame so a session can switch without a rebuild).
     // Tolerance: 0 = current behaviour, 1 = uniformity relative to depth, 2 = 1 + slope-aware bilateral.
     // The linear layer defaults to 2 (FogLayerUpscaleTolerance; 0 = original PSLayerUpscale): measured 1.76 ->
@@ -4119,14 +4121,14 @@ void GfxRenderingAPIDX11::DrawFogVolume(const FastFogVolume& volume, const FastF
         SPDLOG_INFO("Fast3D fog upper air={} half_height={:.1f}", airProfile, constants.lighting[2]);
         lastAirProfile = airProfile;
     }
-    if (airProfile && useSun) {
-        const auto cvars = Ship::Context::GetRawInstance()->GetConsoleVariables();
-        const bool directionalScatter = cvars->GetInteger("gDeveloperTools.FogreKokiriAirPhase", 1) != 0;
-        constants.lighting[3] = directionalScatter ? 0.55f : 0.0f;
-        const int gain = cvars->GetInteger("gDeveloperTools.FogreKokiriBeamGain", 100);
-        constants.solarStyle[0] = std::clamp(gain, 100, 300) * 0.01f;
-        const int shaft = cvars->GetInteger("gDeveloperTools.FogreKokiriShaftStrength", 0);
-        constants.solarStyle[1] = std::clamp(shaft, 0, 300) * 0.01f;
+    if (airFlow && airProfile && useSun) {
+        // All values come from the provider's air profile (validated by the host); none are scene constants here.
+        constants.lighting[3] = flow->air[1];
+        constants.solarStyle[0] = flow->air[2];
+        constants.solarStyle[1] = flow->air[3];
+        constants.solarStyle[2] = flow->shaftHeight;
+        for (int i = 0; i < 4; ++i)
+            constants.shaftAperture[i] = flow->shaft[i];
     }
     constants.visual[0] = gpuLift ? 1.0f : 0.0f;
     if (measurement)

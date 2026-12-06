@@ -233,8 +233,7 @@ struct AbsoluteMouseSample {
 // Single-threaded by construction, so no lock: the window is created in Init (CreateWindowW) and its messages are
 // only pumped by HandleEvents (PeekMessageW/DispatchMessage), which OTRGlobals.cpp calls from the game loop
 // (menu loop and RunCommands). The writers (WndProc/HandleRawInputBuffered/DecodeMouseDelta) and the clearers
-// (SetMouseCapture from Gui::StartFrame -> UpdateMouseCapture, and Mouse.cpp Start/StopFlyCamera via the
-// OnGameStateMainStart hook) all run on that thread. The only std::thread in the host is OTRAudio_Thread, which
+// (SetMouseCapture from Gui::StartFrame -> UpdateMouseCapture) all run on that thread. The only std::thread in the host is OTRAudio_Thread, which
 // never touches the window. If a caller ever moves off this thread, guard this map and mRawMouseDeltaBuf.
 std::map<HANDLE, AbsoluteMouseSample> absoluteMouseSamples;
 
